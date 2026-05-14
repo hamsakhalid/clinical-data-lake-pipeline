@@ -1,0 +1,365 @@
+# ============================================================
+# azure-pipelines.yml
+# Clinical Data Lake — Azure & Snowflake
+# CI/CD Pipeline: Test → Lint → Build → Deploy
+#
+# Stages:
+#   1. CI  — lint, unit tests, coverage
+#   2. DEV — deploy to dev environment
+#   3. QA  — integration tests + deploy to QA
+#   4. PROD — manual approval + deploy to production
+#
+# Author  : Senior Data Engineer
+# ============================================================
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+      - release/*
+  paths:
+    include:
+      - ingestion/**
+      - transformation/**
+      - warehouse/**
+      - orchestration/**
+      - sql/**
+      - config/**
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+
+# ──────────────────────────────────────────────
+# Global Variables
+# ──────────────────────────────────────────────
+variables:
+  pythonVersion: "3.10"
+  azureSubscription: "AzureServiceConnection"
+  acrName: "clinicaldatalakecr"
+  imageRepository: "clinical-data-lake"
+  containerRegistry: "$(acrName).azurecr.io"
+  imageTag: "$(Build.BuildId)"
+  resourceGroupDev:  "rg-clinical-datalake-dev"
+  resourceGroupQA:   "rg-clinical-datalake-qa"
+  resourceGroupProd: "rg-clinical-datalake-prod"
+  databricksHostDev:  "https://adb-dev.azuredatabricks.net"
+  databricksHostProd: "https://adb-prod.azuredatabricks.net"
+
+# ──────────────────────────────────────────────
+# Shared Pipeline Templates
+# ──────────────────────────────────────────────
+stages:
+
+# ════════════════════════════════════════════
+# STAGE 1: Continuous Integration (CI)
+# ════════════════════════════════════════════
+- stage: CI
+  displayName: " CI — Lint, Test, Build"
+  jobs:
+
+  - job: LintAndTest
+    displayName: "Lint + Unit Tests"
+    pool:
+      vmImage: "ubuntu-latest"
+
+    steps:
+
+    - task: UsePythonVersion@0
+      displayName: "Set Python $(pythonVersion)"
+      inputs:
+        versionSpec: "$(pythonVersion)"
+        addToPath: true
+
+    - script: |
+        pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install pytest pytest-cov flake8 black isort mypy
+      displayName: "Install Dependencies"
+
+    - script: |
+        echo "──── Running flake8 linter ────"
+        flake8 ingestion/ transformation/ warehouse/ orchestration/ \
+          --max-line-length=120 \
+          --exclude=__pycache__,.git \
+          --count --statistics
+      displayName: "Lint: flake8"
+
+    - script: |
+        echo "──── Checking code formatting (black) ────"
+        black --check --line-length 120 ingestion/ transformation/ warehouse/
+      displayName: "Lint: black"
+
+    - script: |
+        echo "──── Running unit tests ────"
+        pytest tests/ \
+          -v \
+          --tb=short \
+          --cov=ingestion \
+          --cov=transformation \
+          --cov=warehouse \
+          --cov-report=xml:coverage.xml \
+          --cov-report=html:htmlcov \
+          --junitxml=test-results.xml
+      displayName: "Run Unit Tests + Coverage"
+
+    - task: PublishTestResults@2
+      displayName: "Publish Test Results"
+      condition: always()
+      inputs:
+        testResultsFormat: "JUnit"
+        testResultsFiles: "test-results.xml"
+        testRunTitle: "Unit Tests — Build $(Build.BuildId)"
+
+    - task: PublishCodeCoverageResults@1
+      displayName: "Publish Code Coverage"
+      condition: always()
+      inputs:
+        codeCoverageTool: Cobertura
+        summaryFileLocation: "coverage.xml"
+        reportDirectory: "htmlcov"
+
+    - script: |
+        echo "Coverage threshold check..."
+        python -c "
+        import xml.etree.ElementTree as ET
+        tree = ET.parse('coverage.xml')
+        root = tree.getroot()
+        line_rate = float(root.attrib.get('line-rate', 0))
+        print(f'Line coverage: {line_rate*100:.1f}%')
+        if line_rate < 0.75:
+            raise SystemExit(f'Coverage {line_rate*100:.1f}% below 75% threshold!')
+        print('Coverage gate passed ✅')
+        "
+      displayName: "Coverage Gate (≥75%)"
+
+  # ── Docker Build ──────────────────────────
+  - job: DockerBuild
+    displayName: "Build & Push Docker Image"
+    dependsOn: LintAndTest
+    condition: succeeded()
+    pool:
+      vmImage: "ubuntu-latest"
+
+    steps:
+
+    - task: Docker@2
+      displayName: "Build Docker Image"
+      inputs:
+        command: build
+        containerRegistry: "$(acrName)"
+        repository: "$(imageRepository)"
+        dockerfile: "Dockerfile"
+        tags: |
+          $(imageTag)
+          latest
+
+    - task: Docker@2
+      displayName: "Push to Azure Container Registry"
+      condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+      inputs:
+        command: push
+        containerRegistry: "$(acrName)"
+        repository: "$(imageRepository)"
+        tags: |
+          $(imageTag)
+          latest
+
+    - task: PublishPipelineArtifact@1
+      displayName: "Publish Deployment Artifacts"
+      inputs:
+        targetPath: "$(Pipeline.Workspace)"
+        artifact: "deploy-artifacts"
+
+# ════════════════════════════════════════════
+# STAGE 2: Deploy to DEV
+# ════════════════════════════════════════════
+- stage: DeployDev
+  displayName: " Deploy → DEV"
+  dependsOn: CI
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+
+  jobs:
+  - deployment: DeployToDev
+    displayName: "Deploy to DEV Environment"
+    environment: "clinical-datalake-dev"
+    pool:
+      vmImage: "ubuntu-latest"
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+
+          - task: AzureCLI@2
+            displayName: "Deploy ADF Pipelines to DEV"
+            inputs:
+              azureSubscription: "$(azureSubscription)"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                echo "Deploying Azure Data Factory pipelines to DEV..."
+                az datafactory pipeline create \
+                  --resource-group $(resourceGroupDev) \
+                  --factory-name adf-clinical-dev \
+                  --name clinical-ehr-pipeline \
+                  --pipeline @adf/pipelines/clinical_ehr_pipeline.json
+
+          - task: AzureCLI@2
+            displayName: "Deploy Databricks Jobs to DEV"
+            inputs:
+              azureSubscription: "$(azureSubscription)"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                echo "Syncing notebooks to Databricks DEV workspace..."
+                databricks workspace import_dir \
+                  --host $(databricksHostDev) \
+                  --token $(DATABRICKS_TOKEN_DEV) \
+                  transformation/ \
+                  /clinical-data-lake/transformation \
+                  --overwrite
+
+          - script: |
+              echo "Running Snowflake DDL migrations (DEV)..."
+              python scripts/run_migrations.py --env dev
+            displayName: "Run Snowflake Migrations (DEV)"
+            env:
+              SNOWFLAKE_PASSWORD: $(SNOWFLAKE_PASSWORD_DEV)
+
+          - script: |
+              echo "Running integration tests against DEV..."
+              pytest tests/integration/ -v --env dev
+            displayName: "Integration Tests (DEV)"
+            env:
+              SNOWFLAKE_PASSWORD: $(SNOWFLAKE_PASSWORD_DEV)
+              DATABRICKS_TOKEN: $(DATABRICKS_TOKEN_DEV)
+
+# ════════════════════════════════════════════
+# STAGE 3: Deploy to QA
+# ════════════════════════════════════════════
+- stage: DeployQA
+  displayName: " Deploy → QA"
+  dependsOn: DeployDev
+  condition: succeeded()
+
+  jobs:
+  - deployment: DeployToQA
+    displayName: "Deploy to QA Environment"
+    environment: "clinical-datalake-qa"
+    pool:
+      vmImage: "ubuntu-latest"
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Plan (QA)"
+            inputs:
+              provider: azurerm
+              command: plan
+              workingDirectory: terraform/
+              environmentServiceNameAzureRM: "$(azureSubscription)"
+              backendServiceArm: "$(azureSubscription)"
+              backendAzureRmResourceGroupName: "$(resourceGroupQA)"
+              backendAzureRmStorageAccountName: "stclinicaltfstateqa"
+              backendAzureRmContainerName: "tfstate"
+              backendAzureRmKey: "clinical-datalake-qa.tfstate"
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Apply (QA)"
+            inputs:
+              provider: azurerm
+              command: apply
+              workingDirectory: terraform/
+              environmentServiceNameAzureRM: "$(azureSubscription)"
+
+          - script: |
+              pytest tests/integration/ -v --env qa --markers "not slow"
+            displayName: "Integration Tests (QA)"
+
+# ════════════════════════════════════════════
+# STAGE 4: Deploy to PRODUCTION
+# ════════════════════════════════════════════
+- stage: DeployProd
+  displayName: "Deploy → PRODUCTION"
+  dependsOn: DeployQA
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
+  jobs:
+  - deployment: DeployToProduction
+    displayName: "Deploy to Production (Manual Approval Required)"
+    environment: "clinical-datalake-prod"   # Approval gate configured in Azure DevOps
+    pool:
+      vmImage: "ubuntu-latest"
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Apply (PROD)"
+            inputs:
+              provider: azurerm
+              command: apply
+              workingDirectory: terraform/
+              environmentServiceNameAzureRM: "$(azureSubscription)"
+              backendAzureRmKey: "clinical-datalake-prod.tfstate"
+
+          - task: AzureCLI@2
+            displayName: "Deploy ADF Pipelines to PROD"
+            inputs:
+              azureSubscription: "$(azureSubscription)"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az datafactory pipeline create \
+                  --resource-group $(resourceGroupProd) \
+                  --factory-name adf-clinical-prod \
+                  --name clinical-ehr-pipeline \
+                  --pipeline @adf/pipelines/clinical_ehr_pipeline.json
+
+          - task: AzureCLI@2
+            displayName: "Deploy Databricks Jobs to PROD"
+            inputs:
+              azureSubscription: "$(azureSubscription)"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                databricks workspace import_dir \
+                  --host $(databricksHostProd) \
+                  --token $(DATABRICKS_TOKEN_PROD) \
+                  transformation/ \
+                  /clinical-data-lake/transformation \
+                  --overwrite
+
+          - script: |
+              python scripts/run_migrations.py --env prod
+            displayName: "Run Snowflake Migrations (PROD)"
+            env:
+              SNOWFLAKE_PASSWORD: $(SNOWFLAKE_PASSWORD_PROD)
+
+          - task: AzureCLI@2
+            displayName: "Trigger Initial Pipeline Run (PROD)"
+            inputs:
+              azureSubscription: "$(azureSubscription)"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az datafactory pipeline create-run \
+                  --resource-group $(resourceGroupProd) \
+                  --factory-name adf-clinical-prod \
+                  --name clinical-ehr-pipeline
+
+          - script: |
+              echo " Production deployment completed!"
+              echo "Build: $(Build.BuildId)"
+              echo "Branch: $(Build.SourceBranch)"
+              echo "Deployed at: $(date -u)"
+            displayName: "Deployment Summary"

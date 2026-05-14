@@ -1,0 +1,146 @@
+# ============================================================
+# config.yaml — Clinical Data Lake Configuration
+# Copy to config.yaml and fill in your values.
+# Never commit secrets to Git — use Azure Key Vault!
+# ============================================================
+
+# ──────────────────────────────────────────────
+# Environment
+# ──────────────────────────────────────────────
+environment: dev    # dev | qa | prod
+project_name: clinical-data-lake
+version: "1.0.0"
+
+# ──────────────────────────────────────────────
+# Azure Settings
+# ──────────────────────────────────────────────
+azure:
+  subscription_id: "<your-azure-subscription-id>"
+  tenant_id: "<your-azure-tenant-id>"
+  resource_group: "rg-clinical-datalake-dev"
+  location: "eastus2"
+
+  key_vault:
+    vault_url: "https://kv-clinical-dev.vault.azure.net/"
+    secret_names:
+      adls_connection_string: "adls-connection-string"
+      snowflake_password: "snowflake-password"
+      databricks_token: "databricks-token"
+
+  data_lake:
+    account_name: "clinicaldatalakedev"
+    containers:
+      bronze: "bronze"
+      silver: "silver"
+      gold: "gold"
+      quarantine: "quarantine"
+    paths:
+      ehr: "ehr"
+      claims: "claims"
+      labs: "labs"
+
+  data_factory:
+    name: "adf-clinical-dev"
+    pipelines:
+      ehr_ingest: "clinical-ehr-ingest-pipeline"
+      claims_ingest: "clinical-claims-ingest-pipeline"
+
+  synapse:
+    workspace_name: "synapse-clinical-dev"
+    sql_pool: "clinical-sql-pool"
+
+# ──────────────────────────────────────────────
+# Snowflake Settings
+# ──────────────────────────────────────────────
+snowflake:
+  account: "<your-snowflake-account>.snowflakecomputing.com"
+  user: "CLINICAL_ETL_USER"
+  # password: loaded from Azure Key Vault at runtime
+  warehouse: "CLINICAL_WH"
+  database: "CLINICAL_DB"
+  schemas:
+    staging: "STAGING"
+    dimensions: "DIMENSIONS"
+    facts: "FACTS"
+    analytics: "ANALYTICS"
+    audit: "AUDIT"
+  role: "DATA_ENGINEER"
+  stage_name: "CLINICAL_ADLS_STAGE"
+  connection_timeout: 30
+  max_retries: 3
+
+# ──────────────────────────────────────────────
+# Databricks Settings
+# ──────────────────────────────────────────────
+databricks:
+  host: "https://adb-<workspace-id>.azuredatabricks.net"
+  # token: loaded from Azure Key Vault at runtime
+  cluster_id: "<existing-cluster-id>"
+  spark_config:
+    spark.sql.shuffle.partitions: "200"
+    spark.sql.adaptive.enabled: "true"
+    spark.databricks.delta.optimizeWrite.enabled: "true"
+    spark.databricks.delta.autoCompact.enabled: "true"
+
+# ──────────────────────────────────────────────
+# Airflow Settings
+# ──────────────────────────────────────────────
+airflow:
+  dag_id: "clinical_data_pipeline"
+  schedule: "0 2 * * *"    # Daily 02:00 UTC
+  sla_hours: 6              # Must complete by 06:00 UTC
+  max_active_runs: 1
+  retries: 2
+  retry_delay_minutes: 10
+  connections:
+    snowflake_conn_id: "snowflake_clinical_conn"
+    azure_conn_id: "azure_clinical_conn"
+    databricks_conn_id: "databricks_clinical_conn"
+
+# ──────────────────────────────────────────────
+# Pipeline Settings
+# ──────────────────────────────────────────────
+pipeline:
+  ingestion:
+    supported_formats: ["csv", "parquet", "json"]
+    source_systems: ["epic", "cerner", "allscripts"]
+    batch_size: 100000
+
+  transformation:
+    dq_score_threshold: 0.80        # Records below this → quarantine
+    dedup_keys: ["patient_id", "encounter_id"]
+    phi_fields_to_mask:
+      - patient_name
+      - ssn
+      - dob
+      - address
+      - phone
+      - email
+      - mrn
+
+  snowflake_load:
+    copy_on_error: "CONTINUE"       # CONTINUE | SKIP_FILE | ABORT_STATEMENT
+    purge_after_load: false
+    run_optimize_after_load: true
+
+# ──────────────────────────────────────────────
+# Monitoring & Alerting
+# ──────────────────────────────────────────────
+monitoring:
+  alerts:
+    email: "data-alerts@yourorg.com"
+    slack_webhook: "https://hooks.slack.com/services/xxx/yyy/zzz"
+  thresholds:
+    max_rejection_rate_pct: 5.0
+    min_dq_score: 0.80
+    max_pipeline_duration_hours: 4
+    max_snowflake_query_seconds: 30
+
+# ──────────────────────────────────────────────
+# Logging
+# ──────────────────────────────────────────────
+logging:
+  level: INFO         # DEBUG | INFO | WARNING | ERROR
+  format: "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+  log_dir: "logs/"
+  retention_days: 30

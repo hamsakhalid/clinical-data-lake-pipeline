@@ -1,0 +1,294 @@
+-- ============================================================
+-- dml_transformations.sql
+-- Core DML: Data Transformation, Upserts, Reporting Queries
+--
+-- Sections:
+--   1. SCD Type 2 Patient Dimension Merge
+--   2. Fact Encounter Load (Incremental)
+--   3. Gold Table Refresh Queries
+--   4. Key Reporting Views
+--   5. Performance-Optimized Analytics Queries
+--
+-- Author  : Senior Data Engineer
+-- Project : Clinical Data Lake — Azure & Snowflake
+-- ============================================================
+
+USE DATABASE  CLINICAL_DB;
+USE WAREHOUSE CLINICAL_WH;
+
+
+-- ──────────────────────────────────────────────
+-- 1. SCD TYPE 2 — DIM_PATIENT MERGE
+-- ──────────────────────────────────────────────
+-- Expire old record + insert new record for changed patients
+
+MERGE INTO DIMENSIONS.DIM_PATIENT tgt
+USING (
+    SELECT
+        s.PATIENT_ID,
+        s.PATIENT_TOKEN,
+        s.GENDER_CODE,
+        s.AGE_BAND,
+        s.ZIP_CODE,
+        s.STATE_CODE,
+        s.INSURANCE_TYPE
+    FROM STAGING.STG_EHR_ENCOUNTERS s
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY s.PATIENT_ID ORDER BY s._LOAD_TIMESTAMP DESC) = 1
+) src
+ON tgt.PATIENT_ID = src.PATIENT_ID AND tgt.IS_CURRENT = TRUE
+
+-- Changed records: expire old
+WHEN MATCHED AND (
+    tgt.INSURANCE_TYPE  <> src.INSURANCE_TYPE  OR
+    tgt.ZIP_CODE        <> src.ZIP_CODE         OR
+    tgt.AGE_BAND        <> src.AGE_BAND
+)
+THEN UPDATE SET
+    tgt.EFF_END_DATE    = CURRENT_DATE() - 1,
+    tgt.IS_CURRENT      = FALSE,
+    tgt.UPDATED_AT      = CURRENT_TIMESTAMP()
+
+-- New patients
+WHEN NOT MATCHED THEN INSERT (
+    PATIENT_ID, PATIENT_TOKEN, GENDER_CODE, AGE_BAND,
+    ZIP_CODE, STATE_CODE, INSURANCE_TYPE,
+    EFF_START_DATE, EFF_END_DATE, IS_CURRENT
+) VALUES (
+    src.PATIENT_ID, src.PATIENT_TOKEN, src.GENDER_CODE, src.AGE_BAND,
+    src.ZIP_CODE, src.STATE_CODE, src.INSURANCE_TYPE,
+    CURRENT_DATE(), '9999-12-31', TRUE
+);
+
+-- Insert new version for changed records
+INSERT INTO DIMENSIONS.DIM_PATIENT (
+    PATIENT_ID, PATIENT_TOKEN, GENDER_CODE, AGE_BAND,
+    ZIP_CODE, STATE_CODE, INSURANCE_TYPE,
+    EFF_START_DATE, EFF_END_DATE, IS_CURRENT
+)
+SELECT
+    src.PATIENT_ID,
+    src.PATIENT_TOKEN,
+    src.GENDER_CODE,
+    src.AGE_BAND,
+    src.ZIP_CODE,
+    src.STATE_CODE,
+    src.INSURANCE_TYPE,
+    CURRENT_DATE()  AS EFF_START_DATE,
+    '9999-12-31'    AS EFF_END_DATE,
+    TRUE            AS IS_CURRENT
+FROM STAGING.STG_EHR_ENCOUNTERS src
+INNER JOIN DIMENSIONS.DIM_PATIENT tgt
+    ON  src.PATIENT_ID = tgt.PATIENT_ID
+    AND tgt.IS_CURRENT = FALSE
+    AND tgt.EFF_END_DATE = CURRENT_DATE() - 1
+QUALIFY ROW_NUMBER() OVER (PARTITION BY src.PATIENT_ID ORDER BY src._LOAD_TIMESTAMP DESC) = 1;
+
+
+-- ──────────────────────────────────────────────
+-- 2. FACT_ENCOUNTERS — INCREMENTAL LOAD
+-- ──────────────────────────────────────────────
+MERGE INTO FACTS.FACT_ENCOUNTERS tgt
+USING (
+    SELECT
+        s.ENCOUNTER_ID,
+        dp.PATIENT_SK,
+        dpr.PROVIDER_SK,
+        df.FACILITY_SK,
+        dd.DIAGNOSIS_SK,
+        TO_NUMBER(TO_CHAR(TRY_TO_DATE(s.ADMISSION_DATE, 'YYYY-MM-DD'), 'YYYYMMDD'))  AS ADMISSION_DATE_SK,
+        TO_NUMBER(TO_CHAR(TRY_TO_DATE(s.DISCHARGE_DATE, 'YYYY-MM-DD'), 'YYYYMMDD'))  AS DISCHARGE_DATE_SK,
+        TRY_TO_NUMBER(s.LOS_DAYS)           AS LOS_DAYS,
+        TRY_TO_NUMBER(s.TOTAL_CHARGES)      AS TOTAL_CHARGES,
+        s.PAYER_CODE,
+        s.PROCEDURE_CODE,
+        s.SOURCE_SYSTEM,
+        s._LOAD_TIMESTAMP
+    FROM STAGING.STG_EHR_ENCOUNTERS s
+    LEFT JOIN DIMENSIONS.DIM_PATIENT   dp  ON s.PATIENT_ID   = dp.PATIENT_ID   AND dp.IS_CURRENT  = TRUE
+    LEFT JOIN DIMENSIONS.DIM_PROVIDER  dpr ON s.PROVIDER_ID  = dpr.PROVIDER_ID AND dpr.IS_CURRENT = TRUE
+    LEFT JOIN DIMENSIONS.DIM_FACILITY  df  ON s.FACILITY_ID  = df.FACILITY_ID  AND df.IS_CURRENT  = TRUE
+    LEFT JOIN DIMENSIONS.DIM_DIAGNOSIS dd  ON s.DIAGNOSIS_CODE = dd.DIAGNOSIS_CODE
+) src
+ON tgt.ENCOUNTER_ID = src.ENCOUNTER_ID
+
+WHEN MATCHED THEN UPDATE SET
+    tgt.PATIENT_SK         = src.PATIENT_SK,
+    tgt.TOTAL_CHARGES      = src.TOTAL_CHARGES,
+    tgt.LOS_DAYS           = src.LOS_DAYS,
+    tgt.PAYER_CODE         = src.PAYER_CODE,
+    tgt.UPDATED_AT         = CURRENT_TIMESTAMP()
+
+WHEN NOT MATCHED THEN INSERT (
+    ENCOUNTER_ID, PATIENT_SK, PROVIDER_SK, FACILITY_SK, DIAGNOSIS_SK,
+    ADMISSION_DATE_SK, DISCHARGE_DATE_SK, LOS_DAYS, TOTAL_CHARGES,
+    PAYER_CODE, PROCEDURE_CODE, SOURCE_SYSTEM
+) VALUES (
+    src.ENCOUNTER_ID, src.PATIENT_SK, src.PROVIDER_SK, src.FACILITY_SK, src.DIAGNOSIS_SK,
+    src.ADMISSION_DATE_SK, src.DISCHARGE_DATE_SK, src.LOS_DAYS, src.TOTAL_CHARGES,
+    src.PAYER_CODE, src.PROCEDURE_CODE, src.SOURCE_SYSTEM
+);
+
+
+-- ──────────────────────────────────────────────
+-- 3. GOLD TABLE REFRESH
+-- ──────────────────────────────────────────────
+
+-- Refresh PATIENT_ENCOUNTER_SUMMARY from Facts + Dimensions
+INSERT OVERWRITE INTO ANALYTICS.PATIENT_ENCOUNTER_SUMMARY
+SELECT
+    dp.PATIENT_ID,
+    COUNT(fe.ENCOUNTER_SK)                          AS TOTAL_ENCOUNTERS,
+    SUM(fe.TOTAL_CHARGES)                           AS LIFETIME_CHARGES,
+    AVG(fe.TOTAL_CHARGES)                           AS AVG_ENCOUNTER_CHARGES,
+    AVG(fe.LOS_DAYS)                                AS AVG_LOS_DAYS,
+    MAX(dd.FULL_DATE)                               AS LAST_ADMISSION_DATE,
+    MIN(dd.FULL_DATE)                               AS FIRST_ADMISSION_DATE,
+    SUM(IFF(fe.IS_READMISSION, 1, 0))               AS READMISSION_COUNT,
+    COUNT(DISTINCT fe.DIAGNOSIS_SK)                  AS UNIQUE_DIAGNOSES,
+    COUNT(DISTINCT fe.PROVIDER_SK)                   AS UNIQUE_PROVIDERS,
+    AVG(fe.DQ_SCORE)                                AS AVG_DQ_SCORE,
+    ROUND(
+        SUM(IFF(fe.IS_READMISSION, 1, 0))::FLOAT / NULLIF(COUNT(*), 0)
+    , 4)                                            AS READMISSION_RATE,
+    CASE
+        WHEN READMISSION_RATE >= 0.30 THEN 'HIGH'
+        WHEN READMISSION_RATE >= 0.10 THEN 'MEDIUM'
+        ELSE 'LOW'
+    END                                             AS PATIENT_RISK_TIER,
+    CURRENT_TIMESTAMP()                             AS GOLD_UPDATED_AT,
+    CURRENT_TIMESTAMP()                             AS LOADED_AT
+FROM FACTS.FACT_ENCOUNTERS   fe
+JOIN DIMENSIONS.DIM_PATIENT  dp  ON fe.PATIENT_SK        = dp.PATIENT_SK
+JOIN DIMENSIONS.DIM_DATE     dd  ON fe.ADMISSION_DATE_SK = dd.DATE_SK
+GROUP BY dp.PATIENT_ID;
+
+
+-- ──────────────────────────────────────────────
+-- 4. REPORTING VIEWS
+-- ──────────────────────────────────────────────
+
+-- V1: High-risk patients with recent admissions
+CREATE OR REPLACE VIEW ANALYTICS.VW_HIGH_RISK_PATIENTS AS
+SELECT
+    PATIENT_ID,
+    TOTAL_ENCOUNTERS,
+    READMISSION_COUNT,
+    READMISSION_RATE,
+    LIFETIME_CHARGES,
+    AVG_LOS_DAYS,
+    LAST_ADMISSION_DATE,
+    PATIENT_RISK_TIER
+FROM ANALYTICS.PATIENT_ENCOUNTER_SUMMARY
+WHERE PATIENT_RISK_TIER = 'HIGH'
+  AND LAST_ADMISSION_DATE >= DATEADD(DAY, -90, CURRENT_DATE())
+ORDER BY READMISSION_RATE DESC;
+
+
+-- V2: Monthly facility performance
+CREATE OR REPLACE VIEW ANALYTICS.VW_FACILITY_MONTHLY_PERFORMANCE AS
+SELECT
+    df.FACILITY_NAME,
+    df.FACILITY_TYPE,
+    df.STATE_CODE,
+    DATE_TRUNC('month', fdm.ADMISSION_DATE)     AS REPORT_MONTH,
+    SUM(fdm.DAILY_ADMISSIONS)                   AS MONTHLY_ADMISSIONS,
+    SUM(fdm.TOTAL_DAILY_CHARGES)                AS MONTHLY_CHARGES,
+    AVG(fdm.AVG_LOS)                            AS AVG_LOS,
+    SUM(fdm.READMISSIONS)                       AS TOTAL_READMISSIONS,
+    ROUND(
+        SUM(fdm.READMISSIONS)::FLOAT / NULLIF(SUM(fdm.DAILY_ADMISSIONS), 0)
+    , 4)                                        AS MONTHLY_READMISSION_RATE,
+    SUM(fdm.MEDICARE_ENCOUNTERS)                AS MEDICARE_VOLUME,
+    SUM(fdm.MEDICAID_ENCOUNTERS)                AS MEDICAID_VOLUME,
+    SUM(fdm.COMMERCIAL_ENCOUNTERS)              AS COMMERCIAL_VOLUME
+FROM ANALYTICS.FACILITY_DAILY_METRICS   fdm
+JOIN DIMENSIONS.DIM_FACILITY            df   ON fdm.FACILITY_ID = df.FACILITY_ID AND df.IS_CURRENT = TRUE
+GROUP BY df.FACILITY_NAME, df.FACILITY_TYPE, df.STATE_CODE, REPORT_MONTH
+ORDER BY REPORT_MONTH DESC, MONTHLY_ADMISSIONS DESC;
+
+
+-- V3: Top 20 diagnosis codes by volume
+CREATE OR REPLACE VIEW ANALYTICS.VW_TOP_DIAGNOSIS_CODES AS
+SELECT
+    DIAGNOSIS_CODE,
+    DIAGNOSIS_DESC,
+    ENCOUNTER_COUNT,
+    UNIQUE_PATIENTS,
+    AVG_LOS_DAYS,
+    AVG_CHARGES,
+    TOTAL_CHARGES,
+    COST_PER_PATIENT,
+    DIAGNOSIS_RANK
+FROM ANALYTICS.DIAGNOSIS_ANALYTICS
+WHERE DIAGNOSIS_RANK <= 20
+ORDER BY DIAGNOSIS_RANK;
+
+
+-- V4: Pipeline health dashboard
+CREATE OR REPLACE VIEW AUDIT.VW_PIPELINE_HEALTH AS
+SELECT
+    PARTITION_DATE,
+    DAG_ID,
+    STATUS,
+    ROWS_INGESTED,
+    ROWS_REJECTED,
+    ROUND(ROWS_REJECTED::FLOAT / NULLIF(ROWS_INGESTED, 0) * 100, 2) AS REJECTION_RATE_PCT,
+    AVG_DQ_SCORE,
+    DURATION_SECONDS,
+    COMPLETED_AT
+FROM AUDIT.PIPELINE_AUDIT_LOG
+WHERE PARTITION_DATE >= DATEADD(DAY, -30, CURRENT_DATE())
+ORDER BY PARTITION_DATE DESC, COMPLETED_AT DESC;
+
+
+-- ──────────────────────────────────────────────
+-- 5. PERFORMANCE-OPTIMIZED ANALYTICS QUERIES
+-- ──────────────────────────────────────────────
+
+-- Readmission trend: rolling 30-day window per facility
+WITH daily_readmissions AS (
+    SELECT
+        FACILITY_ID,
+        ADMISSION_DATE,
+        READMISSIONS,
+        DAILY_ADMISSIONS,
+        SUM(READMISSIONS)      OVER (
+            PARTITION BY FACILITY_ID
+            ORDER BY ADMISSION_DATE
+            ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
+        )                                           AS ROLLING_30D_READMISSIONS,
+        SUM(DAILY_ADMISSIONS)  OVER (
+            PARTITION BY FACILITY_ID
+            ORDER BY ADMISSION_DATE
+            ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
+        )                                           AS ROLLING_30D_ADMISSIONS
+    FROM ANALYTICS.FACILITY_DAILY_METRICS
+    WHERE ADMISSION_DATE >= DATEADD(DAY, -90, CURRENT_DATE())
+)
+SELECT
+    FACILITY_ID,
+    ADMISSION_DATE,
+    ROLLING_30D_READMISSIONS,
+    ROLLING_30D_ADMISSIONS,
+    ROUND(
+        ROLLING_30D_READMISSIONS::FLOAT / NULLIF(ROLLING_30D_ADMISSIONS, 0)
+    , 4)                                            AS ROLLING_30D_READMISSION_RATE
+FROM daily_readmissions
+ORDER BY FACILITY_ID, ADMISSION_DATE DESC;
+
+
+-- Payer mix analysis with charge variance
+SELECT
+    fe.PAYER_CODE,
+    COUNT(*)                                    AS ENCOUNTER_COUNT,
+    ROUND(COUNT(*)::FLOAT /
+        SUM(COUNT(*)) OVER () * 100, 2)         AS PAYER_SHARE_PCT,
+    ROUND(AVG(fe.TOTAL_CHARGES), 2)             AS AVG_CHARGES,
+    ROUND(STDDEV(fe.TOTAL_CHARGES), 2)          AS STDDEV_CHARGES,
+    ROUND(MEDIAN(fe.TOTAL_CHARGES), 2)          AS MEDIAN_CHARGES,
+    ROUND(AVG(fe.LOS_DAYS), 2)                  AS AVG_LOS,
+    SUM(fe.TOTAL_CHARGES)                       AS TOTAL_CHARGES
+FROM FACTS.FACT_ENCOUNTERS fe
+WHERE fe.ADMISSION_DATE_SK >= TO_NUMBER(TO_CHAR(DATEADD(YEAR, -1, CURRENT_DATE()), 'YYYYMMDD'))
+GROUP BY fe.PAYER_CODE
+ORDER BY ENCOUNTER_COUNT DESC;

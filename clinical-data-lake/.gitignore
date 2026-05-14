@@ -1,0 +1,67 @@
+# ── Python ────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+pip-wheel-metadata/
+
+# ── Virtual Environments ──────────────────────
+.env
+.venv
+env/
+venv/
+ENV/
+
+# ── Secrets & Credentials ─────────────────────
+config/config.yaml          # Real config with secrets
+*.key
+*.pem
+*.p12
+.env.local
+.env.*.local
+secrets/
+credentials/
+
+# ── Testing & Coverage ────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+test-results.xml
+*.log
+
+# ── IDEs ──────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ── Terraform ─────────────────────────────────
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.backup
+terraform/.terraform.lock.hcl
+terraform/terraform.tfvars
+
+# ── Docker ────────────────────────────────────
+.dockerignore
+
+# ── Data Files (never commit raw data) ────────
+data/
+*.csv
+*.parquet
+*.json
+!config/config.yaml.example
+
+# ── Logs ──────────────────────────────────────
+logs/
+*.log
+audit_*.jsonl

@@ -1,0 +1,12 @@
+pyspark==3.5.1
+snowflake-connector-python
+snowflake-sqlalchemy
+azure-storage-file-datalake
+azure-identity
+azure-keyvault-secrets
+apache-airflow
+pandas
+pyyaml
+pytest
+pytest-cov
+delta-spark
