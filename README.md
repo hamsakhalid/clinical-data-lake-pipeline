@@ -179,7 +179,3 @@ MIT License — see [LICENSE](LICENSE) for details.
 
 **Senior Data Engineer** | Azure • Snowflake • Databricks  
 *8+ years building enterprise data platforms for Healthcare & Banking*
-
-[![LinkedIn](https://img.shields.io/badge/LinkedIn-Connect-blue)](https://linkedin.com/in/yourprofile)
-[![Azure](https://img.shields.io/badge/Azure-DP--203-0078D4)](https://learn.microsoft.com/certifications)
-[![Snowflake](https://img.shields.io/badge/Snowflake-SnowPro-29B5E8)](https://www.snowflake.com/certifications/)
